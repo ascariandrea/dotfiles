@@ -12,6 +12,22 @@ Or, if already cloned:
 ./install.sh
 ```
 
+## tmux theme
+
+Set `TMUX_THEME` to `tokyonight` (default), `catppuccin`, `gruvbox` or `nord`.
+
+To switch in a running tmux server, then reload with `prefix` + `r`:
+
+```sh
+tmux set-environment -g TMUX_THEME gruvbox
+```
+
+To keep it, export it in the shell that starts the tmux server:
+
+```sh
+export TMUX_THEME=gruvbox
+```
+
 ## Agent skills
 
 `agents/skills/` holds skills for opencode and Claude Code. `install.sh` symlinks
