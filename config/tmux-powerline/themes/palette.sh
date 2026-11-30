@@ -1,8 +1,8 @@
 # shellcheck shell=bash
-# Tokyo Night theme (based on the tmux-powerline default theme)
+# Palette-driven theme (based on the tmux-powerline default theme)
 # If changes made here does not take effect, then try to re-create the tmux session to force reload.
 
-# Colours come from ../colors.sh and can be overridden via TMUX_THEME_* variables.
+# Colours come from ../colors.sh, selected by TMUX_THEME.
 # shellcheck source=../colors.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../colors.sh"
 
@@ -19,8 +19,8 @@ else
 fi
 
 # See Color formatting section below for details on what colors can be used here.
-TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR=${TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR:-${TMUX_THEME_BG}}
-TMUX_POWERLINE_DEFAULT_FOREGROUND_COLOR=${TMUX_POWERLINE_DEFAULT_FOREGROUND_COLOR:-${TMUX_THEME_FG}}
+TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR=${TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR:-${THEME_BG}}
+TMUX_POWERLINE_DEFAULT_FOREGROUND_COLOR=${TMUX_POWERLINE_DEFAULT_FOREGROUND_COLOR:-${THEME_FG}}
 # shellcheck disable=SC2034
 TMUX_POWERLINE_SEG_AIR_COLOR=$(tp_air_color)
 
@@ -33,12 +33,12 @@ TMUX_POWERLINE_DEFAULT_RIGHTSIDE_SEPARATOR=${TMUX_POWERLINE_DEFAULT_RIGHTSIDE_SE
 # shellcheck disable=SC2128
 if [ -z "$TMUX_POWERLINE_WINDOW_STATUS_CURRENT" ]; then
 	TMUX_POWERLINE_WINDOW_STATUS_CURRENT=(
-		"#[fg=$TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR,bg=${TMUX_THEME_ACCENT},nobold,noitalics,nounderscore]"
+		"#[fg=$TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR,bg=${THEME_ACCENT},nobold,noitalics,nounderscore]"
 		"$TMUX_POWERLINE_DEFAULT_LEFTSIDE_SEPARATOR"
 		" #I#F "
 		"$TMUX_POWERLINE_SEPARATOR_RIGHT_THIN"
 		" #W "
-		"#[fg=${TMUX_THEME_ACCENT},bg=$TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR,nobold,noitalics,nounderscore]"
+		"#[fg=${THEME_ACCENT},bg=$TMUX_POWERLINE_DEFAULT_BACKGROUND_COLOR,nobold,noitalics,nounderscore]"
 		"$TMUX_POWERLINE_DEFAULT_LEFTSIDE_SEPARATOR"
 	)
 fi
@@ -106,15 +106,15 @@ fi
 # shellcheck disable=SC1143,SC2128
 if [ -z "$TMUX_POWERLINE_LEFT_STATUS_SEGMENTS" ]; then
 	TMUX_POWERLINE_LEFT_STATUS_SEGMENTS=(
-		"tmux_session_info ${TMUX_THEME_ACCENT} ${TMUX_THEME_DARK}"
-		"hostname ${TMUX_THEME_ACCENT_ALT} ${TMUX_THEME_DARK}"
+		"tmux_session_info ${THEME_ACCENT} ${THEME_DARK}"
+		"hostname ${THEME_ACCENT_ALT} ${THEME_DARK}"
 		#"mode_indicator 165 0"
 		#"ifstat 30 255"
 		#"ifstat_sys 30 255"
-		"lan_ip ${TMUX_THEME_MUTED} ${TMUX_THEME_FG} ${TMUX_POWERLINE_SEPARATOR_RIGHT_THIN}"
+		"lan_ip ${THEME_MUTED} ${THEME_FG} ${TMUX_POWERLINE_SEPARATOR_RIGHT_THIN}"
 		#"vpn 24 255 ${TMUX_POWERLINE_SEPARATOR_RIGHT_THIN}"
-		"wan_ip ${TMUX_THEME_MUTED} ${TMUX_THEME_FG}"
-		"vcs_branch ${TMUX_THEME_SURFACE} ${TMUX_THEME_GREEN}"
+		"wan_ip ${THEME_MUTED} ${THEME_FG}"
+		"vcs_branch ${THEME_SURFACE} ${THEME_GREEN}"
 		#"vcs_compare 60 255"
 		#"vcs_staged 64 255"
 		#"vcs_modified 9 255"
@@ -126,16 +126,16 @@ fi
 if [ -z "$TMUX_POWERLINE_RIGHT_STATUS_SEGMENTS" ]; then
 	TMUX_POWERLINE_RIGHT_STATUS_SEGMENTS=(
 		#"earthquake 3 0"
-		"pwd ${TMUX_THEME_SURFACE} ${TMUX_THEME_CYAN}"
+		"pwd ${THEME_SURFACE} ${THEME_CYAN}"
 		#"macos_notification_count 29 255"
 		#"mailcount 9 255"
 		# "now_playing 234 37"
 		#"cpu 240 136"
-		"load ${TMUX_THEME_MUTED} ${TMUX_THEME_FG}"
+		"load ${THEME_MUTED} ${THEME_FG}"
 		#"tmux_mem_cpu_load 234 136"
-		"battery ${TMUX_THEME_GREEN} ${TMUX_THEME_DARK}"
+		"battery ${THEME_GREEN} ${THEME_DARK}"
 		#"air ${TMUX_POWERLINE_SEG_AIR_COLOR} 255"
-		"weather ${TMUX_THEME_CYAN} ${TMUX_THEME_DARK}"
+		"weather ${THEME_CYAN} ${THEME_DARK}"
 		#"rainbarf 0 ${TMUX_POWERLINE_DEFAULT_FOREGROUND_COLOR}"
 		# "$(
 		# 	if (($(tp_cpu_temp_at_least 60))); then
@@ -156,9 +156,9 @@ if [ -z "$TMUX_POWERLINE_RIGHT_STATUS_SEGMENTS" ]; then
 		#"xkb_layout 125 117"
 		#"tmux_continuum_save"
 		#"tmux_continuum_status 14 7"
-		"date_day ${TMUX_THEME_ACCENT} ${TMUX_THEME_DARK}"
-		"date ${TMUX_THEME_ACCENT} ${TMUX_THEME_DARK} ${TMUX_POWERLINE_SEPARATOR_LEFT_THIN}"
-		"time ${TMUX_THEME_ACCENT} ${TMUX_THEME_DARK} ${TMUX_POWERLINE_SEPARATOR_LEFT_THIN}"
+		"date_day ${THEME_ACCENT} ${THEME_DARK}"
+		"date ${THEME_ACCENT} ${THEME_DARK} ${TMUX_POWERLINE_SEPARATOR_LEFT_THIN}"
+		"time ${THEME_ACCENT} ${THEME_DARK} ${TMUX_POWERLINE_SEPARATOR_LEFT_THIN}"
 		#"utc_time 235 136 ${TMUX_POWERLINE_SEPARATOR_LEFT_THIN}"
 	)
 fi
