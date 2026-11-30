@@ -24,7 +24,7 @@ rm -rf ~/.tmux/plugins
 git clone https://github.com/tmux-plugins/tpm ~/.tmux/plugins/tpm
 cp tmux.conf ~/.tmux.conf
 mkdir -p ~/.config/tmux-powerline
-cp config/tmux-powerline/config.sh ~/.config/tmux-powerline/config.sh
+cp -r config/tmux-powerline/. ~/.config/tmux-powerline/
 
 # ── vim ───────────────────────────────────────────────────────────────────────
 curl -fLo ~/.vim/autoload/plug.vim --create-dirs \
