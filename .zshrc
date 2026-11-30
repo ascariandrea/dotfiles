@@ -75,3 +75,16 @@ source /usr/share/zsh-syntax-highlighting/zsh-syntax-highlighting.zsh
 [[ "$TERM_PROGRAM" == "vscode" ]] && . "$(code --locate-shell-integration-path zsh)"
 
 autoload -U +X bashcompinit && bashcompinit
+
+# Secrets sourced from ~/.env (never stored in this file): each key is read with
+# a sed so the value stays out of the repo and out of git history. Only keys
+# listed in env.example are exported here; skills still source ~/.env themselves
+# (`set -a; . ~/.env; set +a`) when they run.
+export CLOUDFLARE_API_TOKEN="$(sed -n 's/^CLOUDFLARE_API_TOKEN=//p' ~/.env | tr -d "\"'" | tail -1)"
+
+# bottegavisiva.it mailbox (info@bottegavisiva.it, SiteGround app password) -
+# read-only IMAP email MCP. OpenCode's background MCP service does not inherit
+# shell exports, so that MCP config reads the same key through a
+# `passwordCommand` running this same sed against ~/.env; the export below is for
+# interactive CLI use only (e.g. `node .../dist/index.js accounts test bottegavisiva`).
+export BOTTEGAVISIVA_IMAP_PASSWORD="$(sed -n 's/^BOTTEGAVISIVA_IMAP_PASSWORD=//p' ~/.env | tr -d "\"'" | tail -1)"
