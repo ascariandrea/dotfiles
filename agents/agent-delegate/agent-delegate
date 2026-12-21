@@ -1,0 +1,543 @@
+#!/usr/bin/env -S python3 -I
+"""agent-delegate: hand a task to an agent session bound to another project folder.
+
+The session runs IN the project's folder, so it loads that project's MCP servers,
+instructions and subagents; the caller never carries them. Works from Claude Code,
+opencode or a plain shell.
+
+  agent-delegate projects                      projects, what they can do, their MCP servers
+                                         and subagents, and Claude sessions running there
+  agent-delegate send <project> [opts] <task>  run <task> there and print the reply
+      --via claude|opencode|auto         client (default: the project's `via`; `auto` = the invoking harness)
+      --queue                            if the project is busy, wait and resume its conversation
+                                         (default: run now in a separate, unremembered session)
+      --new                              start a fresh conversation instead of resuming
+      --mode read|edit|auto              what the session may do on its own (default: the project's `mode`):
+                                         read = reads only; edit = file edits + routine git/read commands;
+                                         auto = commands too (Claude: auto-mode classifier; opencode: --auto).
+                                         Every mode keeps the hard deny list (DENY_SHELL). Capped by the
+                                         project's `max_mode`; a nested hop never exceeds its caller's mode.
+      --allow TOOL                       extra Claude tool to allow (repeatable)
+  agent-delegate forget <project>              drop the remembered conversations for <project>
+  agent-delegate agents                        (re)write, per project, a Claude Code relay subagent
+                                         (@agent-<project>) and an opencode command (/<project>);
+                                         also removes ones for dropped projects
+
+<task> may be `-` to read it from stdin (safe for quotes: `agent-delegate send x - <<'EOF'`).
+
+Conversations are resumed per project and client (state in ~/.local/state/agent-delegate),
+so a follow-up `send` sees the earlier exchange. Projects: ~/.config/agent-delegate/projects.yaml.
+"""
+import fcntl, glob, json, os, subprocess, sys, time
+import yaml
+
+HOME = os.path.expanduser('~')
+CONF = os.environ.get('AGENT_DELEGATE_CONFIG') or os.path.join(HOME, '.config/agent-delegate/projects.yaml')
+STATE = os.path.join(HOME, '.local/state/agent-delegate')
+
+
+def die(msg, code=2):
+    print('agent-delegate: ' + msg, file=sys.stderr)
+    sys.exit(code)
+
+
+def load_projects():
+    try:
+        with open(CONF) as f:
+            data = yaml.safe_load(f) or {}
+    except FileNotFoundError:
+        die('no project list at ' + CONF)
+    for name, p in data.items():
+        p['path'] = os.path.realpath(os.path.expanduser(p['path']))
+        p.setdefault('via', 'auto')
+        p.setdefault('claude_allow', [])
+        p.setdefault('mode', 'read')
+        p.setdefault('max_mode', 'auto')
+        if p['via'] not in VIAS:
+            die(f'{name}: via must be one of {", ".join(VIAS)}')
+        for k in ('mode', 'max_mode'):
+            if p[k] not in MODES:
+                die(f'{name}: {k} must be one of {", ".join(MODES)}')
+        p.setdefault('can', '')
+    return data
+
+
+def read_json(path):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+# ---- discovery -------------------------------------------------------------
+
+def claude_servers(path):
+    cj = read_json(os.path.join(HOME, '.claude.json'))
+    out = {n: 'user' for n in cj.get('mcpServers', {})}
+    out.update({n: 'project' for n in read_json(os.path.join(path, '.mcp.json')).get('mcpServers', {})})
+    out.update({n: 'local' for n in cj.get('projects', {}).get(path, {}).get('mcpServers', {})})
+    return out
+
+
+def opencode_mcp(cfg):
+    m = cfg.get('mcp') or {}
+    servers = m.get('servers') if isinstance(m.get('servers'), dict) else {k: v for k, v in m.items() if isinstance(v, dict)}
+    return [n for n, v in (servers or {}).items() if v.get('enabled', not v.get('disabled', False))]
+
+
+def opencode_servers(path):
+    out = {n: 'global' for n in opencode_mcp(read_json(os.path.join(HOME, '.config/opencode/opencode.json')))}
+    for rel in ('opencode.json', '.opencode/opencode.json'):
+        out.update({n: 'project' for n in opencode_mcp(read_json(os.path.join(path, rel)))})
+    return out
+
+
+def subagents(path, rel):
+    return sorted(os.path.splitext(os.path.basename(f))[0] for f in glob.glob(os.path.join(path, rel, '*.md')))
+
+
+def claude_sessions():
+    try:
+        r = subprocess.run(['claude', 'agents', '--json'], capture_output=True, text=True, timeout=30)
+        return json.loads(r.stdout or '[]')
+    except (OSError, ValueError, subprocess.TimeoutExpired):
+        return []
+
+
+def under(cwd, path):
+    cwd = os.path.realpath(cwd or '')
+    return cwd == path or cwd.startswith(path + os.sep)
+
+
+def cmd_projects(projects):
+    sessions = claude_sessions()
+    for name, p in projects.items():
+        print(f'{name}  ({p["path"]}, via {p["via"]}, mode {p["mode"]}, max {p["max_mode"]})')
+        print(f'  can:      {p["can"]}')
+        if not os.path.isdir(p['path']):
+            print('  MISSING folder')
+            continue
+        cs, os_ = claude_servers(p['path']), opencode_servers(p['path'])
+        print('  claude:   mcp ' + (', '.join(f'{n} [{s}]' for n, s in cs.items()) or '-')
+              + ' | subagents ' + (', '.join(subagents(p['path'], '.claude/agents')) or '-'))
+        print('  opencode: mcp ' + (', '.join(f'{n} [{s}]' for n, s in os_.items()) or '-')
+              + ' | agents ' + (', '.join(subagents(p['path'], '.opencode/agents')) or '-'))
+        if p['claude_allow']:
+            print('  claude_allow: ' + ', '.join(p['claude_allow']))
+        running = [s for s in sessions if under(s.get('cwd'), p['path'])]
+        for s in running:
+            print(f'  session:  {s.get("name")} [{s.get("kind")}, {s.get("status") or s.get("state")}] {s.get("cwd")}')
+        print()
+
+
+# ---- sending ---------------------------------------------------------------
+
+def state_file(project, via):
+    return os.path.join(STATE, f'{project}.{via}')
+
+
+def remembered(project, via):
+    """(session id, worktree or None) of the last delegated conversation."""
+    try:
+        with open(state_file(project, via)) as f:
+            lines = f.read().split('\n')
+    except OSError:
+        return None, None
+    return (lines[0].strip() or None), (lines[1].strip() if len(lines) > 1 and lines[1].strip() else None)
+
+
+def remember(project, via, sid, wt=None):
+    os.makedirs(STATE, mode=0o700, exist_ok=True)
+    with open(state_file(project, via), 'w') as f:
+        f.write(sid + ('\n' + wt if wt else ''))
+
+
+def claim(project, via, wait):
+    """Lock on the project's remembered conversation, held until this process exits: two runs must never resume
+    one session or share its worktree. Returns the open lock file, or None if another run holds it (`wait` queues)."""
+    d = os.path.join(STATE, 'locks')   # apart from the state files, so `forget` never removes a held lock
+    os.makedirs(d, mode=0o700, exist_ok=True)
+    f = open(os.path.join(d, f'{project}.{via}'), 'w')
+    try:
+        fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        if not wait:
+            f.close()
+            return None
+        print(f'[{project}: waiting for the running delegation to finish]', file=sys.stderr)
+        fcntl.flock(f, fcntl.LOCK_EX)
+    return f
+
+
+HOOKS = os.path.join(HOME, '.local/share/agent-delegate/hooks')
+
+
+def git(root, *a):
+    r = subprocess.run(['git', '-C', root, *a], capture_output=True, text=True)
+    return r.stdout.strip() if r.returncode == 0 else None
+
+
+def make_worktree(name, root):
+    """A fresh worktree + branch for one delegated write conversation, inside the project (so it inherits the
+    folder's trust and MCP approvals; .claude/worktrees/ is gitignored), based on the up-to-date default branch."""
+    subprocess.run(['git', '-C', root, 'fetch', '-q', 'origin'], capture_output=True, timeout=60)
+    base = git(root, 'symbolic-ref', '--short', 'refs/remotes/origin/HEAD') or 'HEAD'
+    stamp = time.strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}'   # parallel runs start in the same second
+    wt = os.path.join(root, '.claude', 'worktrees', f'delegate-{name}-{stamp}')
+    branch = f'delegate/{name}-{stamp}'
+    r = subprocess.run(['git', '-C', root, 'worktree', 'add', '-q', '-b', branch, wt, base], capture_output=True, text=True)
+    if r.returncode:
+        die(f'could not create worktree {wt}: {r.stderr.strip()[-400:]}', 1)
+    return wt
+
+
+def guard_env(root, wt):
+    """Env for a write session in worktree `wt`: git runs agent-delegate's hook guard (refuses commits outside
+    `wt` or on main/master and pushes to main/master), which then chains to the repo's own hooks."""
+    orig = git(root, 'config', 'core.hooksPath')
+    if orig:
+        orig = orig if os.path.isabs(orig) else os.path.join(root, orig)
+        if orig == root or orig.startswith(root + os.sep):  # prefer the worktree's copy of tracked hooks; husky's
+            alt = os.path.join(wt, os.path.relpath(orig, root))   # generated `.husky/_` is gitignored, so a fresh
+            orig = alt if os.path.isdir(alt) else orig            # worktree lacks it: then use the main checkout's
+    else:
+        orig = os.path.join(git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir') or os.path.join(root, '.git'), 'hooks')
+    n = int(os.environ.get('GIT_CONFIG_COUNT', '0') or 0)
+    return {'AGENT_DELEGATE_WORKTREE': wt, 'AGENT_DELEGATE_ORIG_HOOKS': orig,
+            'GIT_CONFIG_COUNT': str(n + 1), f'GIT_CONFIG_KEY_{n}': 'core.hooksPath', f'GIT_CONFIG_VALUE_{n}': HOOKS}
+
+
+EDIT_GUARD = os.path.join(HOME, '.local/share/agent-delegate/edit-guard')
+
+
+def claude_guard_settings():
+    """Claude settings for a worktree session: a PreToolUse hook that refuses file edits outside the worktree.
+    (Path deny rules can't express "the main checkout except .claude/worktrees": they deny whole subtrees.)"""
+    return json.dumps({'hooks': {'PreToolUse': [{'matcher': 'Edit|Write|MultiEdit|NotebookEdit',
+                                                 'hooks': [{'type': 'command', 'command': EDIT_GUARD}]}]}})
+
+
+MODES = ['read', 'edit', 'auto']
+VIAS = ['claude', 'opencode', 'auto']
+
+
+def detect_via():
+    """`via: auto` resolves to the harness invoking this CLI: Claude Code sets CLAUDECODE, opencode sets OPENCODE.
+    A plain shell or cron sets neither, so fall back to the historic default, claude."""
+    if os.environ.get('CLAUDECODE') or os.environ.get('CLAUDE_CODE_ENTRYPOINT'):
+        return 'claude'
+    if os.environ.get('OPENCODE') or os.environ.get('OPENCODE_SESSION_ID'):
+        return 'opencode'
+    return 'claude'
+# Hard limits for every delegated run, in both clients and every mode. Tested 2026-12-10: Claude's auto-mode
+# classifier lets a delegated session run `rm -rf` or a force push when the task asks for them (it treats the
+# task text as the user's own request), so these are explicit deny rules, which held, also inside `a && b`.
+# Glob patterns (`*` = any characters, also mid-command), used as-is by both clients: Claude `Bash(<pattern>)`,
+# opencode shell resource. Prefix rules (`Bash(rm -r:*)`) match whole words only and MISSED `rm -rf`: keep globs.
+DENY_SHELL = ['rm -r*', 'rm -R*', 'rm -f*', 'rm --*', 'sudo *', 'find * -delete*', 'find *-exec rm*',
+              'git push*--delete*', 'git push*main*',
+              'git push*master*', 'git reset --hard*', 'git clean*', 'git branch -D*', 'git checkout -- *',
+              'gh pr merge*', 'gh repo delete*', 'kubectl*delete *', 'helm*uninstall*', 'helm*delete *',
+              'microk8s disable*', 'docker system prune*', 'docker volume rm*', 'docker rm*',
+              '*GIT_CONFIG_*', '*AGENT_DELEGATE_WORKTREE*', '*AGENT_DELEGATE_ORIG_HOOKS*', '*core.hooksPath*',
+              '*--no-verify*', 'git commit*-n *', 'git worktree remove*']
+# Commands `edit` mode may run without the classifier: reads plus local git bookkeeping.
+EDIT_SHELL = ['git status', 'git diff', 'git log', 'git show', 'git branch', 'git add', 'git commit', 'git switch',
+              'git checkout -b', 'git worktree add', 'git worktree list', 'ls', 'cat', 'head', 'tail', 'wc', 'grep',
+              'rg', 'agent-delegate send',
+              # media conversion / local file juggling (HEIC/MOV batches, metadata, folder setup)
+              'magick', 'convert', 'identify', 'heif-convert', 'exiftool', 'file', 'ffmpeg', 'ffprobe',
+              'mkdir', 'cp', 'mv']
+WRITE_NOTE = ('You are running a task delegated from another agent session, which cannot see this session. '
+              'In a git project you already run in a dedicated worktree on its own branch: work and commit only '
+              'here; never touch the main checkout, never commit to or push main/master (git hooks refuse it). '
+              'Do not create another worktree. End with what you changed and where: paths, branch, commits.')
+
+
+def send_claude(name, p, task, sid, allow, mode, cwd, env, guarded):
+    cmd = ['claude', '-p', task, '--output-format', 'json', '-n', 'agent-delegate-' + name]
+    if sid:
+        cmd += ['--resume', sid]
+    tools = list(dict.fromkeys(p['claude_allow'] + allow
+                               + ([f'Bash({c}:*)' for c in EDIT_SHELL] if mode == 'edit' else [])))
+    if tools:
+        cmd += ['--allowedTools', ','.join(tools)]
+    # Nobody can answer a prompt in a delegated run: anything that would ask is refused.
+    cmd += ['--permission-prompts', 'none', '--disallowedTools', ','.join(f'Bash({c})' for c in DENY_SHELL)]
+    if guarded:
+        cmd += ['--settings', claude_guard_settings()]
+    if mode != 'read':
+        cmd += ['--permission-mode', 'acceptEdits' if mode == 'edit' else 'auto', '--append-system-prompt', WRITE_NOTE]
+    r = subprocess.run(cmd, cwd=cwd, env=env, capture_output=True, text=True)
+    try:
+        out = json.loads(r.stdout)
+    except ValueError:
+        die(f'claude exited {r.returncode}: {(r.stderr or r.stdout).strip()[-800:]}', 1)
+    return out.get('session_id'), out.get('result') or '', bool(out.get('is_error'))
+
+
+def send_opencode(name, p, task, sid, mode, cwd, env):
+    cmd = ['opencode', 'run', '--standalone', '--format', 'json', '--title', 'agent-delegate-' + name,
+           '--agent', DELEGATE_AGENT + ('' if mode == 'read' else '-' + mode)] + (['--auto'] if mode == 'auto' else [])
+    if sid:
+        cmd += ['--session', sid]
+    r = subprocess.run(cmd + [task], cwd=cwd, env=env, capture_output=True, text=True)
+    new_sid, texts, err = sid, [], False
+    for line in r.stdout.splitlines():
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            continue
+        new_sid = ev.get('sessionID') or new_sid
+        if ev.get('type') == 'text':
+            texts.append(ev.get('part', {}).get('text', ''))
+        elif ev.get('type') == 'error':
+            err = True
+            texts.append(json.dumps(ev.get('error') or ev))
+    if not texts and r.returncode:
+        die(f'opencode exited {r.returncode}: {r.stderr.strip()[-800:]}', 1)
+    return new_sid, '\n'.join(t for t in texts if t), err
+
+
+DELEGATE_AGENT = 'agent-delegate'  # opencode agent for delegated runs (generated by `agent-delegate agents`)
+MAX_DEPTH = 2  # top session -> A -> B; B may not delegate further
+
+
+def cmd_send(projects, args):
+    via, new, queue, allow, rest, mode = None, False, False, [], [], None
+    it = iter(args)
+    for a in it:
+        if a == '--via':
+            via = next(it, None)
+        elif a == '--queue':
+            queue = True
+        elif a == '--new':
+            new = True
+        elif a == '--allow':
+            allow.append(next(it, ''))
+        elif a == '--mode':
+            mode = next(it, None)
+        else:
+            rest.append(a)
+    if len(rest) < 2:
+        die('usage: agent-delegate send <project> [--via claude|opencode|auto] [--mode read|edit|auto] [--queue] [--new] [--allow TOOL] <task>')
+    name, task = rest[0], ' '.join(rest[1:])
+    if task == '-':
+        task = sys.stdin.read().strip()
+        if not task:
+            die('empty task on stdin')
+    if name not in projects:
+        die(f'unknown project {name!r}; known: ' + ', '.join(projects))
+    p = projects[name]
+    via = via or p['via']
+    if via == 'auto':
+        via = detect_via()
+    if via not in ('claude', 'opencode'):
+        die('--via must be claude, opencode or auto')
+    if not os.path.isdir(p['path']):
+        die('folder missing: ' + p['path'])
+    # Recursion guard. A delegated session can delegate again (it loads the same user-scope skill and relays),
+    # so every hop exports the chain of projects so far. A project may not appear twice, and a chain stops at
+    # MAX_DEPTH hops. The caller's own project (by cwd) counts as the chain's start.
+    chain = [c for c in os.environ.get('AGENT_DELEGATE_CHAIN', '').split(':') if c]
+    if not chain:
+        cwd = os.path.realpath(os.getcwd())
+        here = [n for n, q in projects.items()
+                if cwd == os.path.realpath(q['path']) or cwd.startswith(os.path.realpath(q['path']) + os.sep)]
+        chain = here[:1] or ['-']
+    if name in chain:
+        die(f'refusing to delegate to {name!r}: already in the delegation chain ({" -> ".join(chain)}). '
+            'Do the work here instead.')
+    if len(chain) > MAX_DEPTH:
+        die(f'refusing to delegate to {name!r}: chain {" -> ".join(chain)} is already {len(chain) - 1} hops deep '
+            f'(max {MAX_DEPTH}). Answer with what you have.')
+    nested = 'AGENT_DELEGATE_CHAIN' in os.environ
+    os.environ['AGENT_DELEGATE_CHAIN'] = ':'.join(chain + [name])
+    mode = mode or p['mode']
+    if mode not in MODES:
+        die('--mode must be read, edit or auto')
+    if MODES.index(mode) > MODES.index(p['max_mode']):
+        die(f'refusing mode {mode!r} for {name!r}: its max_mode is {p["max_mode"]!r} (projects.yaml).')
+    parent = os.environ.get('AGENT_DELEGATE_MODE')
+    if parent in MODES and MODES.index(mode) > MODES.index(parent):
+        print(f'[mode lowered to {parent!r}: a nested hop never exceeds its caller]', file=sys.stderr)
+        mode = parent
+    os.environ['AGENT_DELEGATE_MODE'] = mode
+    # Nested hops always start fresh and are not remembered, so they never hijack the user's resumable conversation.
+    root = os.path.realpath(p['path'])
+    is_git = git(root, 'rev-parse', '--is-inside-work-tree') == 'true'
+    # While another run holds the project's conversation, this one gets its own: a new session (and worktree),
+    # not remembered. A write in a non-git project has no worktree to separate the two, so it waits instead.
+    lock = None if nested else claim(name, via, wait=queue or (mode != 'read' and not is_git))
+    busy = not nested and lock is None
+    sid, wt = (None, None) if (new or nested or busy) else remembered(name, via)
+    # Write modes in a git project always run in their own worktree (enforced: cwd, Claude edit denies on the
+    # main checkout, opencode external_directory deny, git hook guard). A resumed conversation keeps its worktree;
+    # one that ran in the main checkout (read mode) is not resumed in a write mode, since its cwd differs.
+    if mode != 'read' and is_git:
+        if not (wt and os.path.isdir(wt)):
+            sid, wt = None, make_worktree(name, root)
+    elif wt:
+        sid, wt = None, None   # a read session never resumes a worktree conversation, and vice versa
+    cwd = wt or p['path']
+    env = dict(os.environ, **(guard_env(root, wt) if wt else {}))
+    if via == 'claude':
+        new_sid, text, err = send_claude(name, p, task, sid, allow, mode, cwd, env, bool(wt))
+    else:
+        new_sid, text, err = send_opencode(name, p, task, sid, mode, cwd, env)
+    if new_sid and lock:
+        remember(name, via, new_sid, wt)
+    where = f', worktree {wt} (branch {git(wt, "branch", "--show-current")})' if wt else ''
+    print(f'[{name} via {via}, mode {mode}, session {new_sid or "?"}{", resumed" if sid else ", new"}{", parallel: not remembered" if busy else ""}{where}]', file=sys.stderr)
+    print(text)
+    sys.exit(1 if err else 0)
+
+
+# ---- @-mentionable relay agents --------------------------------------------
+
+MARK = '<!-- generated by `agent-delegate agents` from ~/.config/agent-delegate/projects.yaml: edit there, then rerun -->'
+CLAUDE_AGENTS = os.path.join(HOME, '.claude/agents')
+OPENCODE_AGENTS = os.path.join(HOME, '.config/opencode/agents')
+OPENCODE_COMMANDS = os.path.join(HOME, '.config/opencode/commands')
+
+RELAY = '''{mark}
+
+You are the relay to the **{name}** project ({path}). You do not do the work: a session running in that
+folder has the project's tools ({can}). Hand it the task and return its answer.
+
+1. Write the task so it stands on its own: the remote session sees nothing of this chat. Keep every name,
+   date, id and the wanted output format from the request.
+2. Run exactly this, once, with the task between the markers (a quoted heredoc, so no escaping is needed){timeout}:
+
+       agent-delegate send {name} - <<'DELEGATE_TASK'
+       <the task>
+       DELEGATE_TASK
+
+   Add `--new` after `send {name}` only if the request is unrelated to earlier ones (default: resume).
+3. Return the reply as is. If the command fails, or the reply says something was refused, say so plainly:
+   never add `--mode` or `--allow`, never work around it, never answer from your own knowledge.
+
+Run no other command.
+'''
+
+
+# opencode: a command instead of a relay subagent, so the current agent runs the delegation itself
+COMMAND = '''{mark}
+
+Hand this task to the **{name}** project ({path}). A session running in that folder has the project's tools
+({can}). Do not do the work yourself.
+
+Task:
+
+$ARGUMENTS
+
+1. Write the task so it stands on its own: the other session sees nothing of this chat. Keep every name,
+   date, id and the wanted output format.
+2. Run this, with the task between the markers (a quoted heredoc, so no escaping is needed):
+
+       agent-delegate send {name} - <<'DELEGATE_TASK'
+       <the task>
+       DELEGATE_TASK
+
+   Add `--new` after `send {name}` only if the request is unrelated to earlier ones (default: resume).
+3. Report the reply. If the command fails, or the reply says something was refused, say so plainly: never add
+   `--mode` or `--allow` without the user's OK, and never work around it.
+'''
+
+
+def write_generated(path, text):
+    if os.path.exists(path):
+        with open(path) as f:
+            if MARK not in f.read():
+                print(f'  skip {path}: exists and was not generated by agent-delegate')
+                return
+    with open(path, 'w') as f:
+        f.write(text)
+    print(f'  wrote {path}')
+
+
+def cmd_agents(projects):
+    os.makedirs(CLAUDE_AGENTS, exist_ok=True)
+    os.makedirs(OPENCODE_AGENTS, exist_ok=True)
+    os.makedirs(OPENCODE_COMMANDS, exist_ok=True)
+    for name, p in projects.items():
+        desc = (f'Relay to the {name} project ({p["can"]}). Runs the task in a session inside '
+                f'{p["path"].replace(HOME, "~")} via `agent-delegate` and returns its reply. Use only when the user '
+                f'@-mentions {name}; otherwise run `agent-delegate send` yourself (agent-delegate skill).')
+        args = dict(mark=MARK, name=name, path=p['path'].replace(HOME, '~'), can=p['can'])
+        write_generated(os.path.join(CLAUDE_AGENTS, name + '.md'),
+                        '---\n' + yaml.safe_dump({'name': name, 'description': desc, 'tools': 'Bash',
+                                                  'model': 'haiku'}, sort_keys=False, width=1000)
+                        + '---\n\n' + RELAY.format(timeout=' and a Bash timeout of 600000 ms', **args))
+        write_generated(os.path.join(OPENCODE_COMMANDS, name + '.md'),
+                        '---\n' + yaml.safe_dump({'description': f'Delegate a task to the {name} project ({p["can"]})'},
+                                                 sort_keys=False, width=1000)
+                        + '---\n\n' + COMMAND.format(**args))
+    # The agents delegated opencode sessions run as, one per mode. opencode's default agent may edit and run any
+    # shell command, so delegated runs never use it. Agent rules come after global and project rules and the last
+    # match wins, so the deny list goes LAST here (a project deny would lose to a later agent rule). Headless runs
+    # refuse every `ask`; `auto` mode adds `opencode run --auto`, which approves any left over but never a deny.
+    # Subagents (task) stay refused: a subagent runs under its own rules, without this deny list.
+    deny = [{'action': 'shell', 'resource': c, 'effect': 'deny'} for c in DENY_SHELL]
+    nest = [{'action': 'shell', 'resource': 'agent-delegate send *', 'effect': 'allow'}]
+    # Never `ask`: a paired phone app is notified of every request, even though the headless run answers it at once.
+    def base(effect):
+        return [{'action': a, 'resource': '*', 'effect': effect} for a in ('edit', 'shell', 'webfetch')]
+    variants = {
+        'read': (base('deny') + nest + [{'action': 'task', 'resource': '*', 'effect': 'deny'}],
+                 'Built-in edits, shell commands, subagents and web fetches are refused here: when one is needed, '
+                 'say what you would do instead of trying another route.'),
+        'edit': ([{'action': 'edit', 'resource': '*', 'effect': 'allow'}, {'action': 'shell', 'resource': '*', 'effect': 'allow'},
+                  {'action': 'webfetch', 'resource': '*', 'effect': 'allow'}]
+                 + [{'action': 'shell', 'resource': c + '*', 'effect': 'allow'} for c in EDIT_SHELL]
+                 + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'},
+                    {'action': 'task', 'resource': '*', 'effect': 'deny'}],
+                 'You may edit files, run shell commands and fetch web pages in this project; a fixed deny list '
+                 'blocks destructive commands, and subagents are refused.'),
+        'auto': (base('allow') + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'},
+                         {'action': 'task', 'resource': '*', 'effect': 'deny'}],
+                 'Edits and shell commands run without approval, except a fixed deny list (destructive deletes, '
+                 'pushes to main, remote branch deletes, cluster deletes); subagents are refused.'),
+    }
+    for m, (rules, say) in variants.items():
+        write_generated(os.path.join(OPENCODE_AGENTS, DELEGATE_AGENT + ('' if m == 'read' else '-' + m) + '.md'),
+                        '---\n' + yaml.safe_dump({
+                            'description': f'Used by agent-delegate for delegated (headless) runs in {m} mode. '
+                                           'Not for interactive use.',
+                            'mode': 'primary', 'permissions': rules + deny}, sort_keys=False, width=1000)
+                        + '---\n\n' + (WRITE_NOTE + ' ' if m != 'read' else
+                                       'You are running a task delegated from another agent session. Answer it from '
+                                       'this project. ') + say + '\n\n' + MARK + '\n')
+    modes = {DELEGATE_AGENT, DELEGATE_AGENT + '-edit', DELEGATE_AGENT + '-auto'}
+    # opencode relay subagents are no longer wanted, so only the mode agents stay there
+    for d, keep in ((CLAUDE_AGENTS, set(projects)), (OPENCODE_AGENTS, modes), (OPENCODE_COMMANDS, set(projects))):
+        for f in glob.glob(os.path.join(d, '*.md')):
+            if os.path.splitext(os.path.basename(f))[0] not in keep:
+                with open(f) as fh:
+                    if MARK in fh.read():
+                        os.remove(f)
+                        print(f'  removed {f} (no longer generated)')
+
+
+def main():
+    argv = sys.argv[1:]
+    if not argv or argv[0] in ('-h', '--help', 'help'):
+        print(__doc__.strip())
+        return
+    projects = load_projects()
+    if argv[0] == 'projects':
+        cmd_projects(projects)
+    elif argv[0] == 'send':
+        cmd_send(projects, argv[1:])
+    elif argv[0] == 'agents':
+        cmd_agents(projects)
+    elif argv[0] == 'forget' and len(argv) == 2:
+        for f in glob.glob(state_file(argv[1], '*')):
+            os.remove(f)
+    else:
+        die('unknown command; see agent-delegate --help')
+
+
+if __name__ == '__main__':
+    main()

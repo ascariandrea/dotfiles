@@ -60,6 +60,19 @@ for s in "$PWD"/agents/skills/*/; do
   ln -sfn ../../.config/opencode/skills/"$n" ~/.claude/skills/"$n"
 done
 
+# ── agent-delegate (hand tasks to an agent session in another project folder) ─
+# CLI + git hook guard + Claude edit guard, symlinked so edits land here. The
+# project list is per machine (paths differ): seeded from the example once.
+# `agent-delegate agents` then writes the @-mention relays and opencode mode agents.
+sudo dnf install -y python3-pyyaml
+mkdir -p ~/.local/bin ~/.local/share ~/.config/agent-delegate
+ln -sfn "$PWD/agents/agent-delegate/agent-delegate" ~/.local/bin/agent-delegate
+mkdir -p ~/.local/share/agent-delegate
+ln -sfn "$PWD/agents/agent-delegate/edit-guard" ~/.local/share/agent-delegate/edit-guard
+ln -sfn "$PWD/agents/agent-delegate/hooks" ~/.local/share/agent-delegate/hooks
+[ -f ~/.config/agent-delegate/projects.yaml ] || cp agents/agent-delegate/projects.example.yaml ~/.config/agent-delegate/projects.yaml
+~/.local/bin/agent-delegate agents
+
 # Per-machine values + secrets for the skills (never committed)
 if [ ! -f ~/.env ]; then cp env.example ~/.env; chmod 600 ~/.env; echo "Fill in ~/.env"; fi
 
