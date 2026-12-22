@@ -30,7 +30,7 @@ export TMUX_THEME=gruvbox
 
 ## Agent skills
 
-`agents/skills/` holds skills for opencode and Claude Code. `install.sh` symlinks
+`agents/skills/` holds skills for opencode and Claude Code. `agents/install.sh` symlinks
 each one into `~/.config/opencode/skills/` (canonical) and `~/.claude/skills/`,
 so edits made through either path land in this repo.
 
@@ -38,3 +38,17 @@ The skills are generic: per-machine values and secrets live in `~/.env`
 (template: [`env.example`](env.example), `chmod 600`, never committed). Each
 skill sources it itself (`set -a; . ~/.env; set +a`); it is not exported from
 `.zshrc`.
+
+## agent-delegate
+
+Hands a task to an agent session running in another project folder (`agent-delegate --help`).
+`agents/install.sh` installs it together with the skills. Unlike `install.sh` (Fedora, whole
+machine) it works on macOS and Linux, needs no sudo and touches only agent files:
+
+```sh
+agents/install.sh                 # all skills + agent-delegate
+agents/install.sh agent-delegate  # only that skill + agent-delegate
+```
+
+Projects and per-machine limits live in `~/.config/agent-delegate/projects.yaml`, seeded from
+[`projects.example.yaml`](agents/agent-delegate/projects.example.yaml) and never committed.

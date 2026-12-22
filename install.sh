@@ -42,36 +42,9 @@ sudo dnf install -y git-delta
 mkdir -p ~/.config
 cp -r config/k9s ~/.config/k9s
 
-# ── Agent skills (opencode + Claude Code) ─────────────────────────────────────
-# Symlinked, not copied, so edits land in this repo. opencode dir is canonical;
-# ~/.claude/skills points at it. A pre-existing real dir is moved to a backup
-# outside the skills dirs (a backup left inside would load as a duplicate skill).
-mkdir -p ~/.config/opencode/skills ~/.claude/skills
-SKILLS_BACKUP=~/.local/state/dotfiles-backup/skills-$(date +%Y%m%d%H%M%S)
-for s in "$PWD"/agents/skills/*/; do
-  n=$(basename "$s")
-  for pair in opencode:"$HOME/.config/opencode/skills/$n" claude:"$HOME/.claude/skills/$n"; do
-    tool=${pair%%:*} dst=${pair#*:}
-    if [ -e "$dst" ] && [ ! -L "$dst" ]; then
-      mkdir -p "$SKILLS_BACKUP/$tool" && mv "$dst" "$SKILLS_BACKUP/$tool/"
-    fi
-  done
-  ln -sfn "${s%/}" ~/.config/opencode/skills/"$n"
-  ln -sfn ../../.config/opencode/skills/"$n" ~/.claude/skills/"$n"
-done
-
-# ── agent-delegate (hand tasks to an agent session in another project folder) ─
-# CLI + git hook guard + Claude edit guard, symlinked so edits land here. The
-# project list is per machine (paths differ): seeded from the example once.
-# `agent-delegate agents` then writes the @-mention relays and opencode mode agents.
+# ── Agents: skills + agent-delegate (opencode + Claude Code) ──────────────────
 sudo dnf install -y python3-pyyaml
-mkdir -p ~/.local/bin ~/.local/share ~/.config/agent-delegate
-ln -sfn "$PWD/agents/agent-delegate/agent-delegate" ~/.local/bin/agent-delegate
-mkdir -p ~/.local/share/agent-delegate
-ln -sfn "$PWD/agents/agent-delegate/edit-guard" ~/.local/share/agent-delegate/edit-guard
-ln -sfn "$PWD/agents/agent-delegate/hooks" ~/.local/share/agent-delegate/hooks
-[ -f ~/.config/agent-delegate/projects.yaml ] || cp agents/agent-delegate/projects.example.yaml ~/.config/agent-delegate/projects.yaml
-~/.local/bin/agent-delegate agents
+./agents/install.sh
 
 # Per-machine values + secrets for the skills (never committed)
 if [ ! -f ~/.env ]; then cp env.example ~/.env; chmod 600 ~/.env; echo "Fill in ~/.env"; fi
