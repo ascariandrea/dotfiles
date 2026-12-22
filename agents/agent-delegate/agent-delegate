@@ -768,23 +768,29 @@ def cmd_agents(projects):
     deny = [{'action': 'shell', 'resource': c, 'effect': 'deny'} for c in DENY_SHELL]
     nest = [{'action': 'shell', 'resource': 'agent-delegate send *', 'effect': 'allow'}]
     # Never `ask`: a paired phone app is notified of every request, even though the headless run answers it at once.
+    # Every route to work that would run outside this agent's rules: subagents (`subagent` in opencode 2.x, `task` in
+    # 1.x; a rule for the wrong name matches nothing), Code Mode (`execute`, which reaches the session API), new or
+    # prompted sessions, scheduled automations, and opencode's own worktree tools (they skip the shell deny list).
+    # MCP tools stay available without Code Mode.
+    no_escape = [{'action': a, 'resource': '*', 'effect': 'deny'}
+                 for a in ('subagent', 'task', 'execute', 'opencode_session_*', 'opencode_worktree_*', 'automation_*')]
     def base(effect):
         return [{'action': a, 'resource': '*', 'effect': effect} for a in ('edit', 'shell', 'webfetch')]
     variants = {
-        'read': (base('deny') + nest + [{'action': 'task', 'resource': '*', 'effect': 'deny'}],
+        'read': (base('deny') + nest + no_escape,
                  'Built-in edits, shell commands, subagents and web fetches are refused here: when one is needed, '
                  'say what you would do instead of trying another route.'),
         'edit': ([{'action': 'edit', 'resource': '*', 'effect': 'allow'}, {'action': 'shell', 'resource': '*', 'effect': 'deny'},
                   {'action': 'webfetch', 'resource': '*', 'effect': 'deny'}]
                  + [{'action': 'shell', 'resource': r, 'effect': 'allow'} for c in EDIT_SHELL for r in (c, c + ' *')]
-                 + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'},
-                    {'action': 'task', 'resource': '*', 'effect': 'deny'}],
+                 + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'}]
+                 + no_escape,
                  'You may edit files and run these commands: ' + ', '.join(EDIT_SHELL) + '. Other commands, web '
-                 'fetches and subagents are refused: say what you would do instead of trying another route.'),
-        'auto': (base('allow') + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'},
-                         {'action': 'task', 'resource': '*', 'effect': 'deny'}],
+                 'fetches, subagents and new sessions are refused: say what you would do instead of trying another route.'),
+        'auto': (base('allow') + [{'action': 'external_directory', 'resource': '*', 'effect': 'deny'}]
+                 + no_escape,
                  'Edits and shell commands run without approval, except a fixed deny list (destructive deletes, '
-                 'pushes to main, remote branch deletes, cluster deletes); subagents are refused.'),
+                 'pushes to main, remote branch deletes, cluster deletes); subagents and new sessions are refused.'),
     }
     for m, (rules, say) in (variants.items() if opencode else ()):
         write_generated(os.path.join(OPENCODE_AGENTS, DELEGATE_AGENT + ('' if m == 'read' else '-' + m) + '.md'),

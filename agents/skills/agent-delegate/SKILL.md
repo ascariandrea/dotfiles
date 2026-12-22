@@ -88,7 +88,8 @@ Each project's default and cap are in the yaml; `agent-delegate projects` prints
   - **Not covered:** shell commands that write into the main checkout (`sed -i`, `>`) are left to the
     classifier in Claude and are not blocked in opencode `auto`.
   - Non-git projects run in place.
-- opencode refuses subagents in write modes: a subagent runs under its own rules, without the deny list.
+- opencode refuses subagents, Code Mode, new or prompted sessions, automations and its worktree tools in every mode:
+  whatever they start runs under its own rules, without the deny list.
 - MCP tools follow the project's own rules in every mode. In opencode `auto`, a project MCP rule set to `ask`
   is approved, so projects with live mail, site or vault tools should have `max_mode: read`. A project `.mcp.json`
   server never approved interactively is unavailable to headless Claude: run `claude` in that folder once.
