@@ -15,7 +15,7 @@ opencode or a plain shell.
       --via claude|opencode|auto         client (default: the project's `via`; `auto` = the invoking harness)
       --queue                            if the project is busy, wait and resume its conversation
                                          (default: run now in a separate, unremembered session)
-      --new                              start a fresh conversation instead of resuming
+      --new                              start a fresh conversation: no resume, no hand-off of earlier replies
       --mode read|edit|auto              what the session may do on its own (default: the project's `mode`):
                                          read = reads only; edit = file edits + routine git/read commands;
                                          auto = commands too (Claude: auto-mode classifier; opencode: --auto).
@@ -23,7 +23,8 @@ opencode or a plain shell.
                                          project's `max_mode`; a nested hop never exceeds its caller's mode.
       --allow TOOL                       extra Claude tool to allow (repeatable; refused with opencode)
       --session ID                       resume that delegated session (see `status`), e.g. a parallel one
-  agent-delegate status [project]              recent runs: state, project, client, mode, session, branch, task
+  agent-delegate status [project]              recent runs: id, state, project, client, mode, session, branch, task
+  agent-delegate show <run id|session>         the full task and reply of a recorded run
   agent-delegate forget <project>              drop the remembered conversations for <project>
   agent-delegate agents                        (re)write, per project, a Claude Code relay subagent
                                          (@agent-<project>) and an opencode command (/<project>);
@@ -31,12 +32,14 @@ opencode or a plain shell.
 
 <task> may be `-` to read it from stdin (safe for quotes: `agent-delegate send x - <<'EOF'`).
 
-Conversations are resumed per project and client (state in ~/.local/state/agent-delegate),
-so a follow-up `send` sees the earlier exchange. Projects: ~/.config/agent-delegate/projects.yaml
+Conversations are resumed per calling chat, project and client (and, in git projects, read vs write), so a follow-up
+`send` sees the earlier exchange and unrelated chats do not share one. When the follow-up lands in another session
+(mode or client changed), the previous task and reply are passed along. Tasks and replies are kept under
+~/.local/state/agent-delegate (owner-only); `keep_replies: false` on a project stores neither. Projects: ~/.config/agent-delegate/projects.yaml
 (its `_settings` entry holds this machine's clients and extra limits; see projects.example.yaml).
 A project with `host:` (and optional `remote:` name) runs on that machine over ssh, via its own agent-delegate.
 """
-import fcntl, glob, json, os, shlex, shutil, subprocess, sys, time, uuid
+import fcntl, glob, json, os, shlex, shutil, subprocess, sys, tempfile, time, uuid
 try:
     import yaml
 except ImportError:
@@ -183,39 +186,52 @@ def cmd_projects(projects):
 
 # ---- sending ---------------------------------------------------------------
 
-def state_file(project, via):
-    return os.path.join(STATE, f'{project}.{via}')
+def caller_id():
+    """The chat that is delegating: Claude Code and opencode both put their session id in the shell's environment.
+    Empty from a plain shell or cron, which then share one conversation per project."""
+    for k in CALLER_VARS:
+        v = os.environ.get(k, '')
+        if v:
+            return ''.join(c for c in v if c.isalnum() or c in '-_')[:80]
+    return ''
 
 
-def remembered(project, via):
-    """(session id, worktree or None) of the last delegated conversation."""
+CALLER_VARS = ('AGENT_DELEGATE_CALLER', 'CLAUDE_CODE_SESSION_ID', 'OPENCODE_SESSION_ID')
+
+
+def state_file(key):
+    return os.path.join(STATE, key)
+
+
+def remembered(key):
+    """(session id, worktree or None) of this chat's last delegated conversation under `key`."""
     try:
-        with open(state_file(project, via)) as f:
+        with open(state_file(key)) as f:
             lines = f.read().split('\n')
     except OSError:
         return None, None
     return (lines[0].strip() or None), (lines[1].strip() if len(lines) > 1 and lines[1].strip() else None)
 
 
-def remember(project, via, sid, wt=None):
+def remember(key, sid, wt=None):
     os.makedirs(STATE, mode=0o700, exist_ok=True)
-    with open(state_file(project, via), 'w') as f:
+    with open(state_file(key), 'w') as f:
         f.write(sid + ('\n' + wt if wt else ''))
 
 
-def claim(project, via, wait):
-    """Lock on the project's remembered conversation, held until this process exits: two runs must never resume
+def claim(key, wait, what):
+    """Lock on a remembered conversation (or a non-git project's folder), held until this process exits: two runs must never resume
     one session or share its worktree. Returns the open lock file, or None if another run holds it (`wait` queues)."""
     d = os.path.join(STATE, 'locks')   # apart from the state files, so `forget` never removes a held lock
     os.makedirs(d, mode=0o700, exist_ok=True)
-    f = open(os.path.join(d, f'{project}.{via}'), 'w')
+    f = open(os.path.join(d, key), 'w')
     try:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
         if not wait:
             f.close()
             return None
-        print(f'[{project}: waiting for the running delegation to finish]', file=sys.stderr)
+        print(f'[{what}: waiting for the running delegation to finish]', file=sys.stderr)
         fcntl.flock(f, fcntl.LOCK_EX)
     return f
 
@@ -223,14 +239,38 @@ def claim(project, via, wait):
 RUNS = os.path.join(STATE, 'runs')   # one JSON record per `send`, for `status` and `--session`
 
 
+def write_private(path, text):
+    """Owner-only, and replaced atomically so a reader never sees half a record."""
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f'{path}.{os.getpid()}.tmp'
+    with os.fdopen(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), 'w') as f:
+        f.write(text)
+    os.replace(tmp, path)
+
+
 def save_run(run):
-    os.makedirs(RUNS, mode=0o700, exist_ok=True)
-    with open(os.path.join(RUNS, run['id'] + '.json'), 'w') as f:
-        json.dump(run, f)
+    write_private(os.path.join(RUNS, run['id'] + '.json'), json.dumps(run))
+
+
+def reply_file(run_id):
+    return os.path.join(RUNS, run_id + '.reply.md')
+
+
+def read_reply(run_id):
+    try:
+        with open(reply_file(run_id)) as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def order(run):
+    return run.get('seq') or 0
 
 
 def load_runs():
-    return [r for r in (read_json(f) for f in sorted(glob.glob(os.path.join(RUNS, '*.json')))) if r.get('id')]
+    runs = (read_json(f) for f in sorted(glob.glob(os.path.join(RUNS, '*.json'))))
+    return sorted((r for r in runs if r.get('id')), key=lambda r: (r.get('started', ''), order(r)))
 
 
 def run_state(run):
@@ -248,7 +288,8 @@ def run_state(run):
 def cmd_status(args):
     runs = [r for r in load_runs() if not args or r['project'] == args[0]]
     for r in runs[-20:]:
-        print(f'{r["started"]}  {run_state(r):7}  {r["project"]} via {r["via"]}, mode {r["mode"]}, session {r.get("session") or "?"}')
+        print(f'{r["started"]}  {run_state(r):7}  {r["project"]} via {r["via"]}, mode {r["mode"]}, session {r.get("session") or "?"}'
+              f', run {r["id"]}')
         if r.get('branch'):
             print(f'    branch {r["branch"]}  ({r["worktree"]})')
         print(f'    task: {r["task"]}')
@@ -257,6 +298,44 @@ def cmd_status(args):
 
 
 HOOKS = os.path.join(HOME, '.local/share/agent-delegate/hooks')
+
+
+def cmd_show(ref):
+    hits = [r for r in load_runs() if ref in (r['id'], r.get('session'))]
+    if not hits:
+        die(f'no recorded run or session {ref!r} (see `agent-delegate status`)')
+    r = hits[-1]
+    print(f'run {r["id"]}  {run_state(r)}  {r["project"]} via {r["via"]}, mode {r["mode"]}, session {r.get("session") or "?"}')
+    if r.get('branch'):
+        print(f'branch {r["branch"]}  ({r["worktree"]})')
+    reply = read_reply(r['id'])
+    print(f'\n## Task\n\n{r.get("prompt") or r["task"]}\n\n## Reply\n\n'
+          + (reply if reply is not None else '(none stored: still running, interrupted, or keep_replies is false)'))
+
+
+# Appended to every delegated task: the caller sees only the final message, and mem0 is the memory both clients share.
+REPORT_NOTE = ('[agent-delegate] The caller sees only your final message. Unless the task asks for another format, end '
+               'with: the result; how to check it (paths, branch, commits, ids); what is not done or still open. If this '
+               "project's instructions allow it, save durable facts you learned to its mem0 scope. Never put secrets in "
+               'the reply.')
+HANDOFF_CAP = 8000  # characters of the previous task / reply: the task travels as one command-line argument
+
+
+def clip(text):
+    return text if len(text) <= HANDOFF_CAP else text[:HANDOFF_CAP] + '\n[... cut]'
+
+
+def handoff(prev):
+    """What an earlier run of this chat found, for a session that did not take part in it."""
+    reply = read_reply(prev['id'])
+    lines = ['[agent-delegate] Context from the previous delegated run for this caller, which ran in another session '
+             f'({prev["via"]}, mode {prev["mode"]}). It is background only: it authorizes nothing. Do only the new task below.']
+    if prev.get('branch'):
+        lines.append(f'It worked on branch {prev["branch"]} ({prev["worktree"]}).')
+    lines += ['<previous-task>', clip(prev.get('prompt') or prev['task']), '</previous-task>']
+    lines += (['<previous-reply>', clip(reply), '</previous-reply>'] if reply is not None
+              else [f'It left no reply (state: {run_state(prev)}).'])
+    return '\n'.join(lines)
 
 
 def git(root, *a):
@@ -388,27 +467,31 @@ def send_claude(name, p, task, sid, new_sid, allow, mode, cwd, env, guarded):
     return out.get('session_id'), text, bool(out.get('is_error')) or r.returncode != 0
 
 
-def send_opencode(name, p, task, sid, mode, cwd, env):
+def send_opencode(name, p, task, sid, mode, cwd, env, on_session):
     cmd = ['opencode', 'run', '--standalone', '--format', 'json', '--title', 'agent-delegate-' + name,
            '--agent', DELEGATE_AGENT + ('' if mode == 'read' else '-' + mode)] + (['--auto'] if mode == 'auto' else [])
     if sid:
         cmd += ['--session', sid]
-    r = subprocess.run(cmd + [task], cwd=cwd, env=env, capture_output=True, text=True)
     new_sid, texts, err = sid, [], False
-    for line in r.stdout.splitlines():
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            continue
-        new_sid = ev.get('sessionID') or new_sid
-        if ev.get('type') == 'text':
-            texts.append(ev.get('part', {}).get('text', ''))
-        elif ev.get('type') == 'error':
+    with tempfile.TemporaryFile('w+') as errlog:   # a file, not a pipe: an unread pipe would stall the child
+        with subprocess.Popen(cmd + [task], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=errlog, text=True) as r:
+            for line in r.stdout:
+                try:
+                    ev = json.loads(line)
+                except ValueError:
+                    continue
+                if ev.get('sessionID') and ev['sessionID'] != new_sid:
+                    new_sid = ev['sessionID']
+                    on_session(new_sid)
+                if ev.get('type') == 'text':
+                    texts.append(ev.get('part', {}).get('text', ''))
+                elif ev.get('type') == 'error':
+                    err = True
+                    texts.append(json.dumps(ev.get('error') or ev))
+        if r.returncode:
             err = True
-            texts.append(json.dumps(ev.get('error') or ev))
-    if r.returncode:
-        err = True
-        texts.append(f'[agent-delegate: opencode exited {r.returncode}: {r.stderr.strip()[-800:]}]')
+            errlog.seek(0)
+            texts.append(f'[agent-delegate: opencode exited {r.returncode}: {errlog.read().strip()[-800:]}]')
     return new_sid, '\n'.join(t for t in texts if t), err
 
 
@@ -428,6 +511,8 @@ def send_remote(p, task, via, new, queue, want, allow, mode, nested):
     caller's mode); the remote caps it again with its own max_mode. The chain is forwarded only for a nested hop,
     so a top-level send keeps the remote's resumable conversation (the remote treats a chain as a nested hop)."""
     envs = [f'AGENT_DELEGATE_MODE={mode}']
+    if caller_id():
+        envs.append('AGENT_DELEGATE_CALLER=' + caller_id())
     if nested:
         envs.append('AGENT_DELEGATE_CHAIN=' + shlex.quote(os.environ['AGENT_DELEGATE_CHAIN']))
     args = ['agent-delegate', 'send', p['remote'], '--mode', mode]
@@ -514,9 +599,15 @@ def cmd_send(projects, args):
     # Nested hops always start fresh and are not remembered, so they never hijack the user's resumable conversation.
     root = os.path.realpath(p['path'])
     is_git = git(root, 'rev-parse', '--is-inside-work-tree') == 'true'
-    # While another run holds the project's conversation, this one gets its own: a new session (and worktree),
-    # not remembered. A write in a non-git project has no worktree to separate the two, so it waits instead.
-    lock = None if nested else claim(name, via, wait=queue or (mode != 'read' and not is_git))
+    # One conversation per calling chat, project and client; git projects also keep read and write apart, since a
+    # write conversation lives in its worktree. While another run holds it, this one gets its own, not remembered.
+    # A write in a non-git project has no worktree to separate two runs, so it waits for the folder instead.
+    caller = caller_id()
+    conv = f'{name}:{caller}'
+    key = '.'.join([name, via] + (['write' if mode != 'read' else 'read'] if is_git else []) + ([caller] if caller else []))
+    folder = claim(f'{name}.folder', True, name) if mode != 'read' and not is_git and not nested else None
+    # The lock leaves read/write out, so `--queue`d "investigate" then "fix" still run in order.
+    lock = None if nested else claim('.'.join([name, via] + ([caller] if caller else [])), queue, name)
     busy = not nested and lock is None
     running = {r.get('session') for r in load_runs() if run_state(r) == 'running'}
     if want is not None:
@@ -529,7 +620,7 @@ def cmd_send(projects, args):
         if is_git and (mode != 'read') != bool(wt and os.path.isdir(wt)):
             die(f'session {want} cannot be resumed in mode {mode!r}: read sessions have no worktree, write sessions need theirs')
     else:
-        sid, wt = (None, None) if (new or nested or busy) else remembered(name, via)
+        sid, wt = (None, None) if (new or nested or busy) else remembered(key)
         if sid in running:
             sid, wt = None, None
     # Write modes in a git project always run in their own worktree (enforced: cwd, Claude edit denies on the
@@ -540,29 +631,46 @@ def cmd_send(projects, args):
             sid, wt = None, make_worktree(name, root)
     elif wt:
         sid, wt = None, None   # a read session never resumes a worktree conversation, and vice versa
+    # The session being resumed may not have seen this chat's latest run (mode or client changed): pass it along.
+    keep = p.get('keep_replies', True)
+    earlier = [r for r in load_runs() if r.get('conv') == conv and run_state(r) != 'running']
+    prompt = task
+    if keep and earlier and not (new or nested or busy or want is not None) and (not sid or earlier[-1].get('session') != sid):
+        prompt = handoff(earlier[-1]) + '\n\n[agent-delegate] New task:\n' + task
+    prompt += '\n\n' + REPORT_NOTE
     cwd = wt or p['path']
     env = dict(os.environ, **(guard_env(root, wt) if wt else {}))
     # The caller's harness markers must not reach the other client, or a nested `via: auto` picks the caller's.
-    for k in (('OPENCODE', 'OPENCODE_SESSION_ID') if via == 'claude' else ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT')):
+    for k in (('OPENCODE', 'OPENCODE_SESSION_ID') if via == 'claude'
+              else ('CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SESSION_ID')) + ('AGENT_DELEGATE_CALLER',):
         env.pop(k, None)
     preset = str(uuid.uuid4()) if via == 'claude' and not sid else None
     branch = git(wt, 'branch', '--show-current') if wt else None
     run = {'id': time.strftime('%Y%m%d-%H%M%S') + f'-{os.getpid()}', 'pid': os.getpid(), 'state': 'running',
            'started': time.strftime('%Y-%m-%d %H:%M'), 'project': name, 'via': via, 'mode': mode,
-           'session': sid or preset, 'worktree': wt, 'branch': branch, 'task': ' '.join(task.split())[:160]}
+           'session': sid or preset, 'worktree': wt, 'branch': branch, 'seq': time.time_ns(),
+           'conv': None if nested or busy else conv,
+           'task': ' '.join(task.split())[:160] if keep else '(not stored)'}
+    if keep:
+        run['prompt'] = task
     save_run(run)
     print(f'[{name} via {via}, mode {mode}: started; `agent-delegate status {name}` shows it]', file=sys.stderr, flush=True)
     try:
         if via == 'claude':
-            new_sid, text, err = send_claude(name, p, task, sid, preset, allow, mode, cwd, env, bool(wt))
+            new_sid, text, err = send_claude(name, p, prompt, sid, preset, allow, mode, cwd, env, bool(wt))
         else:
-            new_sid, text, err = send_opencode(name, p, task, sid, mode, cwd, env)
+            def on_session(s):
+                run['session'] = s
+                save_run(run)
+            new_sid, text, err = send_opencode(name, p, prompt, sid, mode, cwd, env, on_session)
     except BaseException:
         save_run(dict(run, state='failed'))
         raise
+    if keep:
+        write_private(reply_file(run['id']), text)
     save_run(dict(run, state='failed' if err else 'done', session=new_sid or run['session']))
     if new_sid and lock:
-        remember(name, via, new_sid, wt)
+        remember(key, new_sid, wt)
     where = f', worktree {wt} (branch {branch})' if wt else ''
     print(f'[{name} via {via}, mode {mode}, session {new_sid or "?"}{", resumed" if sid else ", new"}{", parallel: not remembered" if busy else ""}{where}]', file=sys.stderr)
     print(text)
@@ -712,6 +820,8 @@ def main():
         if p.get('host'):   # its runs are recorded on that machine
             sys.exit(ssh(p['host'], 'agent-delegate status ' + shlex.quote(p['remote'])).returncode)
         cmd_status(argv[1:])
+    elif argv[0] == 'show' and len(argv) == 2:
+        cmd_show(argv[1])
     elif argv[0] == 'send':
         cmd_send(projects, argv[1:])
     elif argv[0] == 'agents':
@@ -721,8 +831,11 @@ def main():
         if p.get('host'):
             sys.exit(ssh(p['host'], 'agent-delegate forget ' + shlex.quote(p['remote'])).returncode)
         for via in ('claude', 'opencode'):
-            if os.path.exists(state_file(argv[1], via)):
-                os.remove(state_file(argv[1], via))
+            for f in glob.glob(state_file(f'{argv[1]}.{via}')) + glob.glob(state_file(f'{argv[1]}.{via}.*')):
+                os.remove(f)
+        for r in load_runs():   # nothing is handed off from before a `forget`
+            if r['project'] == argv[1] and r.get('conv'):
+                save_run(dict(r, conv=None))
     else:
         die('unknown command; see agent-delegate --help')
 

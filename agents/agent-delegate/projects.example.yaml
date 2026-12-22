@@ -9,6 +9,7 @@
 #   mode:         read | edit | auto (default permissions of a delegated run)
 #   max_mode:     cap for --mode
 #   claude_allow: tools a headless Claude session may use without asking (read-only, unless you mean it)
+#   keep_replies: false = store no task or reply (a secrets vault) and hand none off; default true
 #   host, remote: run on another machine over ssh, as project `remote` (default: same name) of ITS agent-delegate
 #
 # `_settings` holds this machine's own limits (all optional, not a project):

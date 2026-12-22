@@ -25,11 +25,13 @@ its answer. Projects and what they can do are listed in `~/.config/agent-delegat
    - **Pick the mode before sending** (see §Modes). The project's `mode` applies by default. If the task needs
      more than that (for example writes in a `read` project, or commands in an `edit` one), ask the user once,
      before sending, then pass `--mode`. Do not send first and ask after the refusal.
-   - Add `--new` to start a fresh conversation. By default it resumes this project's last delegated
-     conversation, so follow-ups ("and the one before?") keep their context.
+   - Add `--new` to start a fresh conversation. By default it resumes the last one **this chat** had with the
+     project, so follow-ups ("and the one before?") keep their context. Other chats have their own; to continue one of
+     theirs, use `--session`. If the follow-up lands in another session (read to write, or another client), the
+     previous task and reply are passed along automatically: no need to repeat the findings.
    - Long tasks: in Claude Code run it with `run_in_background`, and you are notified when it ends. In opencode
      pass a shell timeout of 600000 ms (its default wait is 2 minutes) and wait. Never poll.
-   - Parallel sends to one project are safe: while one run holds the remembered conversation, another starts its
+   - Parallel sends to one project are safe: while one run holds this chat's conversation, another starts its
      own session (and worktree, branched from the default branch, so it does not see the first run's changes).
      That extra session is not remembered. Writes to a non-git project wait in line instead.
    - **Choose per task when the project is busy:** pass `--queue` if the task depends on or continues the running
@@ -37,10 +39,14 @@ its answer. Projects and what they can do are listed in `~/.config/agent-delegat
      overlapping sends as background commands, since a queued one can outlast the Bash timeout. With several
      queued at once the order is not guaranteed, so put ordered steps in one task.
 
-   - **Supervise** with `agent-delegate status [project]`: recent runs with state (running, done, failed, died),
-     session, branch and task. `--session <id>` follows up on one of them, including a parallel or nested run.
+   - **Supervise** with `agent-delegate status [project]`: recent runs with run id, state (running, done, failed,
+     died), session, branch and task. `--session <id>` follows up on one of them, including a parallel or nested run.
+   - **Lost a reply** (interrupted, compacted)? `agent-delegate show <run id|session>` prints the full task and reply.
+     A project with `keep_replies: false` in the yaml stores neither and gets no hand-off: use it where replies can
+     carry secrets.
 
-3. **Relay the reply.** The reply goes to stdout. A status line `[project via client, session id, new|resumed]`
+3. **Relay the reply.** Every task automatically asks the target to end with the result, how to check it and what is
+   still open, and to save durable facts to mem0. The reply goes to stdout. A status line `[project via client, session id, new|resumed]`
    goes to stderr. A non-zero exit means the remote agent reported an error or could not run. Say so; do not
    invent an answer. Check claimed commits and branches with `git -C <worktree> log` before reporting them as done.
    A `[agent-delegate: refused in this run]` block lists what a Claude run was not allowed to do: report it.
