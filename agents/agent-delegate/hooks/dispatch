@@ -1,0 +1,25 @@
+#!/bin/sh
+# agent-delegate git hook guard (installed via GIT_CONFIG_* core.hooksPath, only inside delegated write sessions).
+# Refuses commits outside the session's worktree or on main/master, and pushes to main/master; then runs the
+# repo's own hook of the same name, so husky & co still apply.
+name=$(basename "$0")
+wt=$AGENT_DELEGATE_WORKTREE
+case "$name" in
+  pre-commit)
+    top=$(git rev-parse --show-toplevel 2>/dev/null)
+    if [ -n "$wt" ]; then
+      case "$top" in "$wt"|"$wt"/*) ;; *) echo "agent-delegate: refusing commit in $top: commit only in the session worktree $wt" >&2; exit 1;; esac
+    fi
+    case "$(git branch --show-current)" in main|master) echo "agent-delegate: refusing commit on main/master" >&2; exit 1;; esac ;;
+  pre-push)
+    input=$(cat)
+    if printf '%s\n' "$input" | awk '{print $3}' | grep -qE '^refs/heads/(main|master)$'; then
+      echo "agent-delegate: refusing push to main/master" >&2; exit 1
+    fi
+    orig="$AGENT_DELEGATE_ORIG_HOOKS/$name"
+    if [ -n "$AGENT_DELEGATE_ORIG_HOOKS" ] && [ -x "$orig" ]; then printf '%s\n' "$input" | "$orig" "$@"; exit $?; fi
+    exit 0 ;;
+esac
+orig="$AGENT_DELEGATE_ORIG_HOOKS/$name"
+if [ -n "$AGENT_DELEGATE_ORIG_HOOKS" ] && [ -x "$orig" ]; then exec "$orig" "$@"; fi
+exit 0

@@ -1,0 +1,38 @@
+# Projects the `agent-delegate` CLI / skill can hand work to (see agents/agent-delegate/agent-delegate).
+# Per machine: copy to ~/.config/agent-delegate/projects.yaml, keep only folders that exist here,
+# then run `agent-delegate agents`. Each task runs in a session started IN `path`, so it gets that
+# project's MCP servers, instructions (CLAUDE.md / AGENTS.md) and subagents.
+#
+#   path:         project folder (a worktree under it counts as the project)
+#   can:          one line used to pick the project from a request; keep it concrete
+#   via:          default client, claude | opencode | auto (auto = the invoking harness)
+#   mode:         read | edit | auto (default permissions of a delegated run)
+#   max_mode:     cap for --mode
+#   claude_allow: tools a headless Claude session may use without asking (read-only, unless you mean it)
+#   host, remote: run on another machine over ssh, as project `remote` (default: same name) of ITS agent-delegate
+#
+# `_settings` holds this machine's own limits (all optional, not a project):
+#   clients:            [claude, opencode] by default; list only the ones to use here
+#   deny_shell:         extra command globs refused in every mode, on top of the built-in deny list
+#   edit_shell_exclude: built-in `edit`-mode commands that should NOT run unasked here
+#
+# _settings:
+#   clients: [claude]
+#   deny_shell: ['git push*--force*', 'git push*-f *', 'git push*-f']
+#   edit_shell_exclude: [cp, mv]
+
+home-lab:
+  path: ~/Workspace/home-lab
+  can: homelab monorepo - k3s clusters, LocalAI and its gateway, Paperclip issues, trading-bot, mem0, MCPHub, Cloudflare
+  via: auto
+  mode: auto
+  max_mode: auto
+  claude_allow: []
+
+calibre:
+  path: ~/Calibre Library
+  can: Calibre ebook library (calibredb on ~/Calibre Library) and the Grimmory book library (books.ascariandrea.it, via MCPHub group books) - reorganize, dedupe, fix metadata, authors, series, shelves
+  via: auto
+  mode: edit
+  max_mode: edit
+  claude_allow: ["Bash(calibredb:*)", "mcp__grimmory"]

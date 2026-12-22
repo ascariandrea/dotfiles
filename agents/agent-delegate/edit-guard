@@ -1,0 +1,22 @@
+#!/usr/bin/env -S python3 -I
+"""agent-delegate Claude PreToolUse hook: in a delegated write session, file edits are allowed only inside the
+session's worktree (AGENT_DELEGATE_WORKTREE) or /tmp. Exit 2 blocks the tool call and tells the model why."""
+import json, os, sys
+wt = os.environ.get('AGENT_DELEGATE_WORKTREE')
+if not wt:
+    sys.exit(0)
+try:
+    ev = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+ti = ev.get('tool_input') or {}
+path = ti.get('file_path') or ti.get('notebook_path')
+if not path:
+    sys.exit(0)
+full = os.path.realpath(os.path.join(ev.get('cwd') or os.getcwd(), path))
+ok = [os.path.realpath(wt)]
+if any(full == d or full.startswith(d + os.sep) for d in ok):
+    sys.exit(0)
+print(f'agent-delegate: edits are allowed only inside the session worktree {wt} (got {full}). '
+      'Do not try another route.', file=sys.stderr)
+sys.exit(2)
