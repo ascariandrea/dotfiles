@@ -18,8 +18,9 @@ its answer. Projects and what they can do are listed in `~/.config/agent-delegat
 2. **Send the task.** Run `agent-delegate send <project> - <<'EOF' … EOF` (quoted heredoc: no escaping). Write the
    task so it stands on its own: the other session has none of this chat's context. Include names, branches,
    dates, issue ids and the output you want, for example "list as: sender, date, subject".
-   - Add `--via opencode`, `--via claude` or `--via auto` only if the user asks for a client. Otherwise the project's
-     `via` applies; `auto` (the default for new projects) picks the harness invoking the CLI — Claude Code sets
+   - Either client can delegate to the other. Add `--via opencode` or `--via claude` if the user asks for one, or if
+     the default client is unavailable (quota, sign-in) and the other is enabled on that machine. Otherwise the
+     project's `via` applies; `auto` (the default for new projects) picks the harness invoking the CLI — Claude Code sets
      `CLAUDECODE`, opencode sets `OPENCODE` — falling back to claude from a plain shell or cron.
    - **Pick the mode before sending** (see §Modes). The project's `mode` applies by default. If the task needs
      more than that (for example writes in a `read` project, or commands in an `edit` one), ask the user once,
@@ -27,7 +28,7 @@ its answer. Projects and what they can do are listed in `~/.config/agent-delegat
    - Add `--new` to start a fresh conversation. By default it resumes this project's last delegated
      conversation, so follow-ups ("and the one before?") keep their context.
    - Long tasks: in Claude Code run it with `run_in_background`, and you are notified when it ends. In opencode
-     just wait. Never poll.
+     pass a shell timeout of 600000 ms (its default wait is 2 minutes) and wait. Never poll.
    - Parallel sends to one project are safe: while one run holds the remembered conversation, another starts its
      own session (and worktree, branched from the default branch, so it does not see the first run's changes).
      That extra session is not remembered. Writes to a non-git project wait in line instead.
@@ -36,20 +37,25 @@ its answer. Projects and what they can do are listed in `~/.config/agent-delegat
      overlapping sends as background commands, since a queued one can outlast the Bash timeout. With several
      queued at once the order is not guaranteed, so put ordered steps in one task.
 
+   - **Supervise** with `agent-delegate status [project]`: recent runs with state (running, done, failed, died),
+     session, branch and task. `--session <id>` follows up on one of them, including a parallel or nested run.
+
 3. **Relay the reply.** The reply goes to stdout. A status line `[project via client, session id, new|resumed]`
    goes to stderr. A non-zero exit means the remote agent reported an error or could not run. Say so; do not
    invent an answer. Check claimed commits and branches with `git -C <worktree> log` before reporting them as done.
+   A `[agent-delegate: refused in this run]` block lists what a Claude run was not allowed to do: report it.
 
 ## Modes
 
 | Mode | Claude (`claude -p`) | opencode (`opencode run`) |
 |---|---|---|
 | `read` | only `claude_allow` + project settings; anything else is refused | agent `agent-delegate`: reads; edit/shell/subagents refused |
-| `edit` | `acceptEdits` + routine git/read commands (`EDIT_SHELL`) | agent `agent-delegate-edit`: same |
+| `edit` | `acceptEdits` + routine git/read commands (`EDIT_SHELL`) | agent `agent-delegate-edit`: file edits + `EDIT_SHELL` only |
 | `auto` | `--permission-mode auto`: the auto-mode classifier decides | agent `agent-delegate-auto` + `--auto`: every ask approved |
 
 Each project's default and cap are in the yaml; `agent-delegate projects` prints them.
 
+- `--allow` works only with `--via claude`.
 - **Hard deny list in every mode** (`DENY_SHELL` in the script): `rm -r`, `sudo`, pushes to
   main/master, `git reset --hard`, `git clean`, `kubectl delete`, `helm uninstall`, `docker rm`, and more. It
   holds inside chained commands (`a && b`). Tested 2026-12-10: without it, the classifier ran `rm -rf` and a force
@@ -85,8 +91,8 @@ Each project's default and cap are in the yaml; `agent-delegate projects` prints
 
 An entry with `host:` runs on that machine: `send` calls the remote `agent-delegate send <remote> --mode <mode> -`
 over ssh, with the task on stdin. The remote machine's own projects.yaml, `_settings`, `max_mode`, worktrees, guards
-and remembered conversations apply; the status line comes from there, and so do the paths in it. `forget` is
-forwarded too. `projects` does not list the remote's MCP servers or sessions. Exit 1 with "ssh to … failed" means the
+and remembered conversations apply; the status line comes from there, and so do the paths in it. `forget`,
+`--session` and `status <project>` are forwarded too. `projects` does not list the remote's MCP servers or sessions. Exit 1 with "ssh to … failed" means the
 machine is unreachable or wants a new login: say so. Do not add other remote projects unless the user asks.
 
 ## @-mentions
