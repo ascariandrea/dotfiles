@@ -621,6 +621,14 @@ def cmd_send(projects, args):
             die(f'session {want} cannot be resumed in mode {mode!r}: read sessions have no worktree, write sessions need theirs')
     else:
         sid, wt = (None, None) if (new or nested or busy) else remembered(key)
+        if not sid:
+            # A killed run (state stuck at 'running') never remembered its session: resume its
+            # conversation and worktree instead of building a parallel implementation of the same task.
+            dead = [r for r in load_runs() if r.get('conv') == conv and run_state(r) == 'died']
+            if dead:
+                last = dead[-1]
+                sid = last.get('session') or None
+                wt = last.get('worktree') if last.get('worktree') and os.path.isdir(last['worktree']) else None
         if sid in running:
             sid, wt = None, None
     # Write modes in a git project always run in their own worktree (enforced: cwd, Claude edit denies on the
@@ -654,6 +662,9 @@ def cmd_send(projects, args):
     if keep:
         run['prompt'] = task
     save_run(run)
+    # Remember the session before launching, not only on success: a killed run then stays resumable.
+    if sid or preset:
+        remember(key, sid or preset, wt)
     print(f'[{name} via {via}, mode {mode}: started; `agent-delegate status {name}` shows it]', file=sys.stderr, flush=True)
     try:
         if via == 'claude':
@@ -662,6 +673,7 @@ def cmd_send(projects, args):
             def on_session(s):
                 run['session'] = s
                 save_run(run)
+                remember(key, s, wt)   # a killed opencode run stays resumable too
             new_sid, text, err = send_opencode(name, p, prompt, sid, mode, cwd, env, on_session)
     except BaseException:
         save_run(dict(run, state='failed'))
